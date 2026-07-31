@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 import base64
+import ipaddress
 import os
 import secrets
 import select
 import socket
+import ssl
 import threading
 import urllib.parse
 import time
@@ -84,141 +86,196 @@ def check_credentials(username: str | None, password: str | None) -> bool:
         return True
     return secrets.compare_digest(username or "", expected_user) and secrets.compare_digest(password or "", expected_pass)
 
-def dns_query_over_tun0(host: str, qtype: int, dns_server: str, timeout: float) -> str | None:
-    import random
-    sock = None
-    try:
-        tx_id = random.getrandbits(16).to_bytes(2, "big")
-        flags = b"\x01\x00"
-        questions = b"\x00\x01"
-        rrs = b"\x00\x00\x00\x00\x00\x00"
+DOH_ENDPOINTS = (
+    ("1.1.1.1", "cloudflare-dns.com"),
+    ("8.8.8.8", "dns.google"),
+)
+MAX_DOH_RESPONSE = 128 * 1024
 
-        qname = b""
-        for part in host.split("."):
-            if not part:
-                continue
-            part_bytes = part.encode("idna")
-            if len(part_bytes) > 63:
-                return None
-            qname += len(part_bytes).to_bytes(1, "big") + part_bytes
-        qname += b"\x00"
 
-        qtype_qclass = qtype.to_bytes(2, "big") + b"\x00\x01"
-        packet = tx_id + flags + questions + rrs + qname + qtype_qclass
+def _dns_question(host: str, qtype: int, tx_id: bytes) -> tuple[bytes, bytes]:
+    labels = host.rstrip(".").split(".")
+    if not labels or any(not label for label in labels):
+        raise ValueError("Invalid DNS name")
+    qname = b""
+    for label in labels:
+        encoded = label.encode("idna")
+        if len(encoded) > 63:
+            raise ValueError("DNS label is too long")
+        qname += bytes((len(encoded),)) + encoded
+    question = qname + b"\x00" + qtype.to_bytes(2, "big") + b"\x00\x01"
+    packet = tx_id + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + question
+    return packet, question
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(timeout)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tun0")
-        except OSError as e:
-            if "operation not permitted" in str(e).lower() or e.errno == 1:
-                print("[DNS 绑定失败] [错误代码 3006] DNS 解析绑定 tun0 权限不足，请确保程序以 root 权限运行！", flush=True)
-            elif "no such device" in str(e).lower() or e.errno == 19:
-                print("[DNS 绑定失败] [错误代码 3004] DNS 解析绑定 tun0 失败，网卡设备不存在，请检查 VPN 连接！", flush=True)
-            return None
-        sock.sendto(packet, (dns_server, 53))
-        resp, _ = sock.recvfrom(4096)
-    except Exception:
+
+def _skip_dns_name(packet: bytes, offset: int) -> int:
+    while offset < len(packet):
+        length = packet[offset]
+        if length == 0:
+            return offset + 1
+        if length & 0xC0 == 0xC0:
+            if offset + 2 > len(packet):
+                raise ValueError("Truncated DNS pointer")
+            return offset + 2
+        if length & 0xC0 or length > 63 or offset + 1 + length > len(packet):
+            raise ValueError("Invalid DNS name")
+        offset += 1 + length
+    raise ValueError("Truncated DNS name")
+
+
+def _parse_dns_answer(response: bytes, tx_id: bytes, question: bytes, qtype: int) -> str | None:
+    if len(response) < 12 or response[:2] != tx_id:
         return None
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except Exception:
-                pass
-
-    try:
-        if len(resp) < 12 or resp[:2] != tx_id:
-            return None
-        rcode = resp[3] & 0x0F
-        if rcode != 0:
-            return None
-
-        offset = 12
-        while offset < len(resp):
-            length = resp[offset]
-            if length == 0:
-                offset += 1
-                break
-            if (length & 0xC0) == 0xC0:
-                offset += 2
-                break
-            offset += 1 + length
-
-        offset += 4
-        answers_count = int.from_bytes(resp[6:8], "big")
-        for _ in range(answers_count):
-            if offset >= len(resp):
-                break
-            while offset < len(resp):
-                length = resp[offset]
-                if length == 0:
-                    offset += 1
-                    break
-                if (length & 0xC0) == 0xC0:
-                    offset += 2
-                    break
-                offset += 1 + length
-            if offset + 10 > len(resp):
-                break
-            atype = int.from_bytes(resp[offset : offset + 2], "big")
-            aclass = int.from_bytes(resp[offset + 2 : offset + 4], "big")
-            rdlength = int.from_bytes(resp[offset + 8 : offset + 10], "big")
-            offset += 10
-            if offset + rdlength > len(resp):
-                break
-            record = resp[offset : offset + rdlength]
-            if atype == qtype and aclass == 1:
-                if qtype == 1 and rdlength == 4:
-                    return socket.inet_ntoa(record)
-                if qtype == 28 and rdlength == 16:
-                    return socket.inet_ntop(socket.AF_INET6, record)
-            offset += rdlength
-    except Exception:
+    flags = int.from_bytes(response[2:4], "big")
+    if not flags & 0x8000 or flags & 0x000F or int.from_bytes(response[4:6], "big") != 1:
         return None
+    question_end = 12 + len(question)
+    if question_end > len(response) or response[12:question_end] != question:
+        return None
+    offset = question_end
+    for _ in range(int.from_bytes(response[6:8], "big")):
+        offset = _skip_dns_name(response, offset)
+        if offset + 10 > len(response):
+            return None
+        answer_type = int.from_bytes(response[offset : offset + 2], "big")
+        answer_class = int.from_bytes(response[offset + 2 : offset + 4], "big")
+        length = int.from_bytes(response[offset + 8 : offset + 10], "big")
+        offset += 10
+        if offset + length > len(response):
+            return None
+        record = response[offset : offset + length]
+        if answer_type == qtype and answer_class == 1:
+            if qtype == 1 and length == 4:
+                return socket.inet_ntop(socket.AF_INET, record)
+            if qtype == 28 and length == 16:
+                return socket.inet_ntop(socket.AF_INET6, record)
+        offset += length
     return None
 
-def resolve_dns_over_tun0(host: str, dns_server: str = "8.8.8.8", timeout: float = 3.0) -> str | None:
+
+def _decode_chunked_http(body: bytes) -> bytes:
+    decoded = bytearray()
+    while True:
+        size_line, separator, body = body.partition(b"\r\n")
+        if not separator:
+            raise ValueError("Malformed chunked response")
+        size = int(size_line.split(b";", 1)[0], 16)
+        if size == 0:
+            return bytes(decoded)
+        if size > MAX_DOH_RESPONSE or len(body) < size + 2 or body[size : size + 2] != b"\r\n":
+            raise ValueError("Invalid chunk size")
+        decoded.extend(body[:size])
+        if len(decoded) > MAX_DOH_RESPONSE:
+            raise ValueError("DoH response is too large")
+        body = body[size + 2 :]
+
+
+def _doh_request(packet: bytes, server_ip: str, server_name: str, timeout: float) -> bytes:
+    raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    response = bytearray()
     try:
-        socket.inet_aton(host)
-        return host
-    except OSError:
-        pass
+        raw_sock.settimeout(timeout)
+        raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tun0")
+        raw_sock.connect((server_ip, 443))
+        context = ssl.create_default_context()
+        with context.wrap_socket(raw_sock, server_hostname=server_name) as tls_sock:
+            request = (
+                b"POST /dns-query HTTP/1.1\r\n"
+                + f"Host: {server_name}\r\n".encode("ascii")
+                + b"Accept: application/dns-message\r\n"
+                + b"Content-Type: application/dns-message\r\n"
+                + f"Content-Length: {len(packet)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + packet
+            )
+            tls_sock.sendall(request)
+            while len(response) <= MAX_DOH_RESPONSE:
+                chunk = tls_sock.recv(16384)
+                if not chunk:
+                    break
+                response.extend(chunk)
+            if len(response) > MAX_DOH_RESPONSE:
+                raise ValueError("DoH response is too large")
+    except Exception:
+        raw_sock.close()
+        raise
+
+    headers, separator, body = bytes(response).partition(b"\r\n\r\n")
+    if not separator:
+        raise ValueError("Malformed DoH HTTP response")
+    header_lines = headers.split(b"\r\n")
+    if len(header_lines) < 2 or b" 200 " not in header_lines[0]:
+        raise ValueError("DoH server returned an error")
+    parsed_headers: dict[bytes, bytes] = {}
+    for line in header_lines[1:]:
+        name, colon, value = line.partition(b":")
+        if colon:
+            parsed_headers[name.strip().lower()] = value.strip().lower()
+    if b"application/dns-message" not in parsed_headers.get(b"content-type", b""):
+        raise ValueError("Unexpected DoH content type")
+    if b"chunked" in parsed_headers.get(b"transfer-encoding", b""):
+        body = _decode_chunked_http(body)
+    elif b"content-length" in parsed_headers:
+        length = int(parsed_headers[b"content-length"])
+        if length > MAX_DOH_RESPONSE or len(body) < length:
+            raise ValueError("Invalid DoH content length")
+        body = body[:length]
+    return body
+
+
+def dns_query_over_tun0(host: str, qtype: int, dns_server: str, timeout: float) -> str | None:
     try:
-        socket.inet_pton(socket.AF_INET6, host)
-        return host
-    except OSError:
+        server_name = "cloudflare-dns.com" if dns_server == "1.1.1.1" else "dns.google"
+        tx_id = secrets.token_bytes(2)
+        packet, question = _dns_question(host, qtype, tx_id)
+        response = _doh_request(packet, dns_server, server_name, timeout)
+        return _parse_dns_answer(response, tx_id, question, qtype)
+    except Exception:
+        return None
+
+
+def resolve_dns_over_tun0(host: str, dns_server: str | None = None, timeout: float = 3.0) -> str | None:
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
         pass
-    return dns_query_over_tun0(host, 1, dns_server, timeout) or dns_query_over_tun0(host, 28, dns_server, timeout)
+    endpoints = ((dns_server, "cloudflare-dns.com" if dns_server == "1.1.1.1" else "dns.google"),) if dns_server else DOH_ENDPOINTS
+    for server_ip, server_name in endpoints:
+        for qtype in (1, 28):
+            try:
+                tx_id = secrets.token_bytes(2)
+                packet, question = _dns_question(host, qtype, tx_id)
+                response = _doh_request(packet, server_ip, server_name, timeout)
+                answer = _parse_dns_answer(response, tx_id, question, qtype)
+                if answer:
+                    return answer
+            except Exception:
+                continue
+    return None
+
 
 def create_connection(address: tuple[str, int], timeout: float = 20) -> socket.socket:
     host, port = address
     resolved_ip = resolve_dns_over_tun0(host)
-    if resolved_ip:
-        host = resolved_ip
+    if not resolved_ip:
+        raise OSError("[ERR_PROXY_DNS_FAILED] DNS-over-HTTPS through tun0 failed; refusing local DNS fallback")
+    ip = ipaddress.ip_address(resolved_ip)
+    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tun0")
+        destination = (str(ip), port, 0, 0) if family == socket.AF_INET6 else (str(ip), port)
+        sock.connect(destination)
+        return sock
+    except OSError as error:
+        sock.close()
+        if "operation not permitted" in str(error).lower() or error.errno == 1:
+            raise OSError("[ERR_PROXY_BIND_TUN_PERM_DENIED] Binding to tun0 requires CAP_NET_RAW") from error
+        if "no such device" in str(error).lower() or error.errno == 19:
+            raise OSError("[ERR_ROUTE_DEV_NOT_FOUND] tun0 is unavailable") from error
+        raise
 
-    err = None
-    for res in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
-        af, socktype, proto, canonname, sa = res
-        sock = None
-        try:
-            sock = socket.socket(af, socktype, proto)
-            sock.settimeout(timeout)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"tun0")
-            sock.connect(sa)
-            return sock
-        except OSError as e:
-            err = e
-            if "operation not permitted" in str(e).lower() or e.errno == 1:
-                err = OSError(f"[错误代码 3006] [ERR_PROXY_BIND_TUN_PERM_DENIED] 绑定虚拟网卡 tun0 失败，权限不足！必须以 root 权限运行，或者进程缺少 CAP_NET_RAW 权限。")
-            elif "no such device" in str(e).lower() or e.errno == 19:
-                err = OSError(f"[错误代码 3004] [ERR_ROUTE_DEV_NOT_FOUND] 绑定虚拟网卡 tun0 失败，找不到设备！这通常是因为 OpenVPN 核心未能成功连接或已被异常终止。")
-            if sock is not None:
-                sock.close()
-    if err is not None:
-        raise err
-    else:
-        raise OSError("getaddrinfo returns empty list")
 
 def relay(left: socket.socket, right: socket.socket) -> None:
     sockets = [left, right]

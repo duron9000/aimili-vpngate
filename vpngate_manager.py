@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import ipaddress
 import json
 import os
 import queue
@@ -123,24 +124,23 @@ UI_PORT = env_int("UI_PORT", 8787, 1, 65535)
 INVALID_BACKOFF_SECONDS = env_int("INVALID_BACKOFF_SECONDS", 30 * 60, 1)
 POLICY_ROUTE_TABLE = env_int("POLICY_ROUTE_TABLE", 1100, 1, 4294967295)
 POLICY_RULE_PRIORITY = env_int("POLICY_RULE_PRIORITY", 11000, 1, 32765)
+UI_SESSION_TTL_SECONDS = env_int("UI_SESSION_TTL_SECONDS", 12 * 3600, 300, 86400)
+DEFAULT_SECRET_PATH = secrets.token_hex(16)
 
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
-def secure_bind_host(host: Any, allow_env: str, service_name: str) -> str:
+def secure_bind_host(host: Any, allow_env: str | None, service_name: str) -> str:
     value = str(host or "127.0.0.1").strip()
     if value in LOOPBACK_HOSTS:
         return value
-    if os.environ.get(allow_env) == "1":
+    if allow_env and os.environ.get(allow_env) == "1":
         return value
-    print(
-        f"[Security] Refusing public {service_name} bind {value!r}; "
-        f"set {allow_env}=1 only after adding TLS, authentication and firewall restrictions.",
-        flush=True,
-    )
+    override_hint = f"; {allow_env}=1 is required" if allow_env else ""
+    print(f"[Security] Refusing public {service_name} bind {value!r}{override_hint}.", flush=True)
     return "127.0.0.1"
 
 LOCAL_PROXY_HOST = secure_bind_host(LOCAL_PROXY_HOST, "ALLOW_PUBLIC_PROXY", "proxy")
-UI_HOST = secure_bind_host(UI_HOST, "ALLOW_PUBLIC_UI", "Web UI")
+UI_HOST = secure_bind_host(UI_HOST, None, "Web UI")
 
 ROOT_DIR = Path(sys.executable).resolve().parent if globals().get("__compiled__") else Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ["VPNGATE_DATA_DIR"]).resolve() if os.environ.get("VPNGATE_DATA_DIR") else ROOT_DIR / "vpngate_data"
@@ -218,8 +218,6 @@ def read_json(path: Path, default: Any) -> Any:
         except (OSError, json.JSONDecodeError):
             return default
 
-import hashlib
-
 def generate_random_password() -> str:
     import string
     chars = string.ascii_letters + string.digits
@@ -250,7 +248,7 @@ def load_ui_config() -> dict[str, Any]:
         auth_file = DATA_DIR / "ui_auth.json"
         config = {
             "username": "",
-            "secret_path": "EJsW2EeBo9lY",
+            "secret_path": DEFAULT_SECRET_PATH,
             "password": "",
             "host": UI_HOST,
             "port": UI_PORT,
@@ -275,7 +273,7 @@ def load_ui_config() -> dict[str, Any]:
             except Exception:
                 pass
         
-        safe_host = secure_bind_host(config.get("host"), "ALLOW_PUBLIC_UI", "Web UI")
+        safe_host = secure_bind_host(config.get("host"), None, "Web UI")
         if config.get("host") != safe_host:
             config["host"] = safe_host
             updated = True
@@ -323,10 +321,6 @@ try:
         UI_HOST = _init_cfg["host"]
 except Exception:
     pass
-
-def get_session_token(password: str, username: str = "admin") -> str:
-    salt = "aimilivpn_secure_salt_2026"
-    return hashlib.sha256((username + ":" + password + salt).encode("utf-8")).hexdigest()
 
 _last_cleanup_time = 0.0
 
@@ -409,7 +403,7 @@ def get_state() -> dict[str, Any]:
     ui_cfg = load_ui_config()
     state["username"] = ui_cfg.get("username", "admin")
     state["port"] = ui_cfg.get("port", 8787)
-    state["secret_path"] = ui_cfg.get("secret_path", "EJsW2EeBo9lY")
+    state["secret_path"] = ui_cfg.get("secret_path", DEFAULT_SECRET_PATH)
     state["password_set"] = bool(ui_cfg.get("password"))
     state["proxy_port"] = ui_cfg.get("proxy_port", 7928)
     state["routing_mode"] = ui_cfg.get("routing_mode", "auto")
@@ -725,6 +719,7 @@ def validate_openvpn_config(content: str) -> None:
     if not content or len(content.encode("utf-8")) > 768 * 1024:
         raise ValueError("OpenVPN configuration is empty or too large")
     inline_block: str | None = None
+    seen: set[str] = set()
     for line_number, raw_line in enumerate(content.splitlines(), 1):
         line = raw_line.strip()
         if not line or line.startswith(("#", ";")):
@@ -738,12 +733,84 @@ def validate_openvpn_config(content: str) -> None:
             if block_name not in SAFE_OPENVPN_INLINE_BLOCKS:
                 raise ValueError(f"Unsafe OpenVPN inline block <{block_name}> on line {line_number}")
             inline_block = block_name
+            seen.add(block_name)
             continue
-        directive = line.split(None, 1)[0].lstrip("-").lower()
+        try:
+            parts = shlex.split(line, posix=True)
+        except ValueError as error:
+            raise ValueError(f"Invalid OpenVPN syntax on line {line_number}") from error
+        if not parts:
+            continue
+        directive = parts[0].lstrip("-").lower()
+        arguments = parts[1:]
         if directive not in SAFE_OPENVPN_DIRECTIVES:
             raise ValueError(f"Unsafe OpenVPN directive {directive!r} on line {line_number}")
+        if directive in SAFE_OPENVPN_INLINE_BLOCKS:
+            raise ValueError(f"File-backed OpenVPN directive {directive!r} is forbidden on line {line_number}")
+        if directive == "auth-user-pass" and arguments:
+            raise ValueError(f"File-backed auth-user-pass is forbidden on line {line_number}")
+        if directive == "remote-cert-tls" and [arg.lower() for arg in arguments] != ["server"]:
+            raise ValueError(f"remote-cert-tls must verify a server on line {line_number}")
+        if directive == "verify-x509-name" and arguments != ["opengw.net", "name"]:
+            raise ValueError(f"Unexpected VPNGate certificate identity on line {line_number}")
+        if directive in {"compress", "comp-lzo"}:
+            raise ValueError(f"OpenVPN compression is forbidden on line {line_number}")
+        seen.add(directive)
     if inline_block:
         raise ValueError(f"Unterminated OpenVPN inline block <{inline_block}>")
+    missing = {"client", "remote", "ca", "cert", "key"} - seen
+    if missing:
+        raise ValueError(f"OpenVPN configuration is missing required fields: {', '.join(sorted(missing))}")
+
+
+def validate_vpngate_endpoint(content: str, expected_ip: str) -> None:
+    try:
+        expected = ipaddress.ip_address(expected_ip.strip())
+    except ValueError as error:
+        raise ValueError("VPNGate CSV row contains an invalid IP address") from error
+    if not expected.is_global:
+        raise ValueError("VPNGate endpoint must be a public IP address")
+    inline_block: str | None = None
+    remote_count = 0
+    for line_number, raw_line in enumerate(content.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if inline_block:
+            if line.lower() == f"</{inline_block}>":
+                inline_block = None
+            continue
+        if line.startswith("<") and line.endswith(">") and not line.startswith("</"):
+            inline_block = line[1:-1].strip().lower()
+            continue
+        try:
+            parts = shlex.split(line, posix=True)
+        except ValueError as error:
+            raise ValueError(f"Invalid OpenVPN syntax on line {line_number}") from error
+        if not parts or parts[0].lstrip("-").lower() != "remote":
+            continue
+        if len(parts) < 2:
+            raise ValueError(f"OpenVPN remote is missing a host on line {line_number}")
+        try:
+            remote_ip = ipaddress.ip_address(parts[1])
+        except ValueError as error:
+            raise ValueError(f"OpenVPN remote must be a numeric IP on line {line_number}") from error
+        if remote_ip != expected or not remote_ip.is_global:
+            raise ValueError(f"OpenVPN remote does not match the VPNGate CSV IP on line {line_number}")
+        if len(parts) >= 3:
+            try:
+                port = int(parts[2])
+            except ValueError as error:
+                raise ValueError(f"OpenVPN remote port is invalid on line {line_number}") from error
+            if not 1 <= port <= 65535:
+                raise ValueError(f"OpenVPN remote port is invalid on line {line_number}")
+        if len(parts) > 4:
+            raise ValueError(f"OpenVPN remote has unexpected arguments on line {line_number}")
+        if len(parts) == 4 and parts[3].lower() not in {"udp", "udp4", "udp6", "tcp", "tcp4", "tcp6", "tcp-client"}:
+            raise ValueError(f"OpenVPN remote protocol is invalid on line {line_number}")
+        remote_count += 1
+    if remote_count == 0:
+        raise ValueError("OpenVPN configuration contains no remote endpoint")
 
 def load_blacklist() -> dict[str, dict[str, Any]]:
     now = time.time()
@@ -783,6 +850,7 @@ def mark_blacklisted(node: dict[str, Any], message: str) -> None:
 
 def row_to_node(row: dict[str, str], config_text: str) -> dict[str, Any]:
     ip = row.get("IP", "")
+    validate_vpngate_endpoint(config_text, ip)
     country_short = row.get("CountryShort", "")
     remote_host, remote_port, proto = vpn_utils.parse_remote(config_text, ip)
     node_id = safe_name("_".join([country_short or "XX", ip or remote_host, str(remote_port), proto]))
@@ -952,19 +1020,25 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
             "--auth-nocache",
             "--script-security",
             "0",
+            "--remote-cert-tls",
+            "server",
+            "--verify-x509-name",
+            "opengw.net",
+            "name",
+            "--tls-version-min",
+            "1.2",
+            "--allow-compression",
+            "no",
         ]
     )
     
     version = get_openvpn_version()
     if version >= 2.5:
-        command.extend(["--data-ciphers", "AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"])
+        command.extend(["--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC"])
     else:
-        command.extend(["--ncp-ciphers", "AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"])
+        command.extend(["--ncp-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC"])
 
     command.extend(["--verb", "3"])
-    
-    if os.path.exists("/etc/ssl/certs"):
-        command.extend(["--capath", "/etc/ssl/certs"])
     
     try:
         if vpn_utils.is_config_tcp(content):
@@ -3255,12 +3329,12 @@ INDEX_HTML = r"""<!doctype html>
       <form id="credentials_form" onsubmit="saveCredentials(event)">
         <div class="form-group" style="margin-bottom: 12px;">
           <label class="form-label" for="cred_username">管理账号</label>
-          <input type="text" id="cred_username" class="input-field" required placeholder="请输入管理账号">
+          <input type="text" id="cred_username" class="input-field" required minlength="1" maxlength="64" placeholder="请输入管理账号">
         </div>
         
         <div class="form-group" style="margin-bottom: 12px;">
           <label class="form-label" for="cred_password">安全密码</label>
-          <input type="password" id="cred_password" class="input-field" placeholder="留空则保留当前密码">
+          <input type="password" id="cred_password" class="input-field" minlength="12" maxlength="256" placeholder="留空则保留当前密码（新密码至少 12 位）">
         </div>
 
         <div class="form-group" style="margin-bottom: 12px;">
@@ -3270,7 +3344,7 @@ INDEX_HTML = r"""<!doctype html>
         
         <div class="form-group" style="margin-bottom: 20px;">
           <label class="form-label" for="cred_suffix">登录安全后缀 (仅字母和数字)</label>
-          <input type="text" id="cred_suffix" class="input-field" required pattern="[A-Za-z0-9]+" placeholder="EJsW2EeBo9lY">
+          <input type="text" id="cred_suffix" class="input-field" required minlength="16" maxlength="64" pattern="[A-Za-z0-9]{16,64}" placeholder="至少 16 位字母或数字">
         </div>
         
         <div style="display: flex; gap: 12px; justify-content: flex-end;">
@@ -3730,9 +3804,9 @@ function render(){
   if ($("active")) $("active").textContent = activeNode ? 1 : 0; 
   
   const statusMessage = state.last_check_message || "";
-  const activeNodeInfo = activeNode ? `<span class="badge available" style="margin-left:8px; padding:2px 8px;">${esc(translateCountry(activeNode.country))} (${activeNode.id})</span>` : `<span class="badge unavailable" style="margin-left:8px; padding:2px 8px;">无</span>`;
+  const activeNodeInfo = activeNode ? `<span class="badge available" style="margin-left:8px; padding:2px 8px;">${esc(translateCountry(activeNode.country))} (${esc(activeNode.id)})</span>` : `<span class="badge unavailable" style="margin-left:8px; padding:2px 8px;">无</span>`;
   const localProxy = state.local_proxy || `http://127.0.0.1:${state.proxy_port || 7928}`;
-  if ($("status")) { $("status").innerHTML=`<span class="status-dot"></span>HTTP 代理本地接口：${localProxy} | 活动节点：${activeNodeInfo} | 状态：${statusMessage}`; }
+  if ($("status")) { $("status").innerHTML=`<span class="status-dot"></span>HTTP 代理本地接口：${esc(localProxy)} | 活动节点：${activeNodeInfo} | 状态：${esc(statusMessage)}`; }
   
   // Update proxy test status card based on background checks
   const pBadge = $("proxy_status_badge");
@@ -4795,7 +4869,7 @@ def check_proxy_health() -> dict[str, Any]:
             proxy_url = f"socks5h://{p_host}:{LOCAL_PROXY_PORT}"
             proxy_user, proxy_pass = proxy_server.get_proxy_credentials()
             cmd = [
-                "curl", "-s",
+                "curl", "-sS", "--fail", "--proto", "=https",
                 "-w", "\n%{time_total} %{http_code}",
                 "-x", proxy_url,
                 url,
@@ -4820,10 +4894,10 @@ def check_proxy_health() -> dict[str, Any]:
         return None
 
     try:
-        result = _curl_check_ip("http://ip.sb")
+        result = _curl_check_ip("https://ip.sb")
         if result:
             return result
-        result = _curl_check_ip("http://api.ipify.org")
+        result = _curl_check_ip("https://api.ipify.org")
         if result:
             return result
             
@@ -4979,7 +5053,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_secret_path(self) -> str:
         ui_cfg = load_ui_config()
-        return ui_cfg.get("secret_path", "EJsW2EeBo9lY")
+        return ui_cfg.get("secret_path", DEFAULT_SECRET_PATH)
 
     def is_authorized(self) -> bool:
         ui_cfg = load_ui_config()
@@ -5005,6 +5079,8 @@ class Handler(BaseHTTPRequestHandler):
             exp_time = active_sessions.get(session_token)
             if exp_time is not None and exp_time > time.time():
                 return True
+            if exp_time is not None:
+                active_sessions.pop(session_token, None)
         return False
 
     def validate_path(self) -> str:
@@ -5025,7 +5101,13 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def log_message(self, format: str, *args: Any) -> None:
-        print(f"[{self.log_date_time_string()}] {format % args}", flush=True)
+        request_path = urllib.parse.urlsplit(getattr(self, "path", "/")).path
+        secret_path = self.get_secret_path()
+        prefix = f"/{secret_path}" if secret_path else ""
+        if prefix and (request_path == prefix or request_path.startswith(prefix + "/")):
+            request_path = "/<redacted>" + request_path[len(prefix):]
+        status = str(args[1]) if len(args) > 1 else "-"
+        print(f"[{self.log_date_time_string()}] {getattr(self, 'command', '-')} {request_path} {status}", flush=True)
 
     def send_bytes(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
         self.send_response(status)
@@ -5254,9 +5336,9 @@ class Handler(BaseHTTPRequestHandler):
                     and secrets.compare_digest(input_pwd, str(expected_pwd))
                     and secrets.compare_digest(input_uname, str(expected_uname))
                 ):
-                    token = uuid.uuid4().hex
+                    token = secrets.token_urlsafe(32)
                     with lock:
-                        active_sessions[token] = time.time() + 30 * 24 * 3600
+                        active_sessions[token] = time.time() + UI_SESSION_TTL_SECONDS
                         failed_login_attempts.pop(self.client_address[0], None)
                     body = json.dumps({"ok": True}).encode("utf-8")
                     self.send_response(HTTPStatus.OK)
@@ -5266,7 +5348,7 @@ class Handler(BaseHTTPRequestHandler):
                     secret_path = self.get_secret_path()
                     cookie_path = f"/{secret_path}/" if secret_path else "/"
                     secure_cookie = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
-                    self.send_header("Set-Cookie", f"session={token}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age=2592000{secure_cookie}")
+                    self.send_header("Set-Cookie", f"session={token}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age={UI_SESSION_TTL_SECONDS}{secure_cookie}")
                     self.end_headers()
                     self.wfile.write(body)
                 else:
@@ -5317,8 +5399,11 @@ class Handler(BaseHTTPRequestHandler):
                 new_suffix = str(payload.get("secret_path") or "").strip()
                 
                 ui_cfg = load_ui_config()
-                if not new_username or (not new_password and not ui_cfg.get("password")):
+                if not (1 <= len(new_username) <= 64) or (not new_password and not ui_cfg.get("password")):
                     self.send_json({"ok": False, "error": "用户名不能为空；首次设置时密码不能为空"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if new_password and not (12 <= len(new_password) <= 256):
+                    self.send_json({"ok": False, "error": "新密码长度必须为 12 至 256 个字符"}, HTTPStatus.BAD_REQUEST)
                     return
                 
                 try:
@@ -5329,14 +5414,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "网页管理端口范围必须是 1 至 65535"}, HTTPStatus.BAD_REQUEST)
                     return
 
-                if not new_suffix or not re.match(r"^[A-Za-z0-9]+$", new_suffix):
+                if not re.fullmatch(r"[A-Za-z0-9]{16,64}", new_suffix):
                     self.send_json({"ok": False, "error": "安全后缀仅能由英文字母和数字组成"}, HTTPStatus.BAD_REQUEST)
                     return
 
                 expected_username = ui_cfg.get("username", "")
                 expected_password = ui_cfg.get("password", "")
                 expected_port = ui_cfg.get("port", 8787)
-                expected_suffix = ui_cfg.get("secret_path", "EJsW2EeBo9lY")
+                expected_suffix = ui_cfg.get("secret_path", DEFAULT_SECRET_PATH)
 
                 ui_cfg["username"] = new_username
                 if new_password:

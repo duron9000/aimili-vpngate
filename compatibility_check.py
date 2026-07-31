@@ -13,7 +13,8 @@ with tempfile.TemporaryDirectory() as data_dir:
     rejected: list[str] = []
     for row in rows[:100]:
         try:
-            manager.decode_config(row.get("OpenVPN_ConfigData_Base64", ""))
+            config = manager.decode_config(row.get("OpenVPN_ConfigData_Base64", ""))
+            manager.validate_vpngate_endpoint(config, row.get("IP", ""))
             accepted += 1
         except Exception as exc:
             rejected.append(str(exc))

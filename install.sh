@@ -97,34 +97,32 @@ if [ -f "${INSTALL_DIR}/.local_dev" ]; then
     echo -e "${GREEN}检测到本地开发模式 (.local_dev)，跳过 git pull/reset 保持本地修改。${PLAIN}"
 else
     if [ -d "${INSTALL_DIR}" ]; then
-        echo -e "  -> 目录 ${INSTALL_DIR} 已存在，正在更新并强制覆盖本地源码..."
+        echo -e "  -> 目录 ${INSTALL_DIR} 已存在，正在执行安全 fast-forward 更新..."
         cd "${INSTALL_DIR}"
-        git fetch --all || true
-        git checkout "${DEPLOY_BRANCH}" || git checkout -b "${DEPLOY_BRANCH}" "origin/${DEPLOY_BRANCH}" || true
-        echo -e "  -> 正在强制重置本地源码至 origin/${DEPLOY_BRANCH} ..."
-        if git reset --hard "origin/${DEPLOY_BRANCH}"; then
-            echo -e "${GREEN}  -> 源码更新成功！${PLAIN}"
-        else
-            if git pull origin "${DEPLOY_BRANCH}"; then
-                echo -e "${GREEN}  -> 源码更新成功！${PLAIN}"
-            else
-                echo -e "${YELLOW}  -> 警告: git pull/reset 失败，将保留当前本地源码并继续安装。${PLAIN}"
-            fi
+        ACTUAL_ORIGIN=$(git remote get-url origin 2>/dev/null || true)
+        if [ "$ACTUAL_ORIGIN" != "$GITHUB_URL" ]; then
+            echo -e "${RED}  -> Security error: unexpected origin URL; refusing a root update.${PLAIN}"
+            exit 1
         fi
+        if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+            echo -e "${RED}  -> Security error: tracked files are dirty; refusing to overwrite them.${PLAIN}"
+            exit 1
+        fi
+        git fetch --prune origin "${DEPLOY_BRANCH}"
+        CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+        if [ "$CURRENT_BRANCH" != "$DEPLOY_BRANCH" ]; then
+            echo -e "${RED}  -> Security error: current branch does not match the deployment branch.${PLAIN}"
+            exit 1
+        fi
+        git merge --ff-only "origin/${DEPLOY_BRANCH}"
+        echo -e "${GREEN}  -> 源码 fast-forward 更新成功！${PLAIN}"
     else
         echo -e "  -> 正在克隆 GitHub 仓库 ${GITHUB_URL} (分支: ${DEPLOY_BRANCH}) ..."
         if git clone -b "${DEPLOY_BRANCH}" "${GITHUB_URL}" "${INSTALL_DIR}"; then
             echo -e "${GREEN}  -> 克隆成功！${PLAIN}"
         else
-            echo -e "  -> 尝试默认克隆..."
-            if git clone "${GITHUB_URL}" "${INSTALL_DIR}"; then
-                cd "${INSTALL_DIR}"
-                git checkout "${DEPLOY_BRANCH}" || git checkout -b "${DEPLOY_BRANCH}" "origin/${DEPLOY_BRANCH}" || true
-                echo -e "${GREEN}  -> 克隆成功！${PLAIN}"
-            else
-                echo -e "${RED}  -> 错误: 无法克隆仓库 ${GITHUB_URL}，请检查网络！${PLAIN}"
-                exit 1
-            fi
+            echo -e "${RED}  -> 错误: 无法从预期分支克隆仓库 ${GITHUB_URL}。${PLAIN}"
+            exit 1
         fi
     fi
 fi
@@ -132,6 +130,13 @@ fi
 # 5. Configure Service
 echo -e "\n${YELLOW}[3/4] 正在配置系统服务...${PLAIN}"
 if command -v systemctl >/dev/null 2>&1; then
+    SERVICE_USER="aimilivpn"
+    if ! id "$SERVICE_USER" >/dev/null 2>&1; then
+        useradd --system --home-dir "${INSTALL_DIR}/vpngate_data" --shell /usr/sbin/nologin "$SERVICE_USER"
+    fi
+    SERVICE_GROUP=$(id -gn "$SERVICE_USER")
+    install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_GROUP" "${INSTALL_DIR}/vpngate_data"
+    chown -R "$SERVICE_USER:$SERVICE_GROUP" "${INSTALL_DIR}/vpngate_data"
     echo -e "  -> 检测到 systemd，正在创建服务配置 /lib/systemd/system/aimilivpn.service ..."
     cat > /lib/systemd/system/aimilivpn.service <<EOF
 [Unit]
@@ -140,18 +145,36 @@ After=network.target
 
 [Service]
 Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_GROUP}
 WorkingDirectory=${INSTALL_DIR}
 ExecStart=/usr/bin/python3 vpngate_manager.py
 Restart=always
 RestartSec=5
 EnvironmentFile=-/etc/default/aimilivpn
+Environment=PYTHONDONTWRITEBYTECODE=1
 UMask=0077
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=${INSTALL_DIR}/vpngate_data
 ProtectKernelModules=true
 ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
 RestrictSUIDSGID=true
+RemoveIPC=true
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target
@@ -209,12 +232,12 @@ def generate_random_password():
 
 def generate_random_suffix():
     import secrets
-    return secrets.token_urlsafe(18)
+    return secrets.token_hex(16)
 
 def load_ui_cfg():
     import json
     path = "/opt/aimilivpn/vpngate_data/ui_auth.json"
-    cfg = {"host": "127.0.0.1", "port": 8787, "secret_path": "EJsW2EeBo9lY", "password": ""}
+    cfg = {"host": "127.0.0.1", "port": 8787, "secret_path": generate_random_suffix(), "password": ""}
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -233,6 +256,12 @@ def save_ui_cfg(cfg):
         with open(path, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
         os.chmod(path, 0o600)
+        try:
+            import pwd
+            service_user = pwd.getpwnam("aimilivpn")
+            os.chown(path, service_user.pw_uid, service_user.pw_gid)
+        except (KeyError, PermissionError):
+            pass
         return True
     except Exception:
         return False
@@ -390,7 +419,7 @@ def print_line(text=""):
 def print_status():
     cfg = load_ui_cfg()
     ui_port = cfg.get("port", 8787)
-    secret_path = cfg.get("secret_path", "EJsW2EeBo9lY")
+    secret_path = cfg.get("secret_path", "")
     proxy_port = cfg.get("proxy_port", 7928)
     state = load_state()
     is_connecting = state.get("is_connecting", False)
@@ -532,8 +561,31 @@ def update_service():
                 time.sleep(3)
                 return
             
-            # Fetch remote origin updates
-            subprocess.run(["git", "fetch", "--all"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # Only update the reviewed deployment branch from the expected fork.
+            status = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=no"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            if status:
+                raise RuntimeError("Tracked files are dirty; refusing to overwrite local changes")
+            origin = subprocess.run(
+                ["git", "remote", "get-url", "origin"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            if origin != "https://github.com/duron9000/aimili-vpngate.git":
+                raise RuntimeError("Unexpected origin URL; refusing a root update")
+            deployed_branch = subprocess.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            if deployed_branch != "hardening/racknerd-safe":
+                raise RuntimeError("Unexpected deployment branch")
+            subprocess.run(
+                ["git", "fetch", "--prune", "origin", deployed_branch],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             
             # Detect remote branch (prefer current local branch, fallback to origin/main or origin/master)
             curr = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
@@ -551,7 +603,7 @@ def update_service():
             
             if local_commit == remote_commit:
                 print("\n【版本状态】当前已是最新版本，无需更新！")
-                override = input("是否强制重新拉取代码并覆盖安装？(y/N): ").strip().lower()
+                override = input("是否重新运行安全安装流程？(y/N): ").strip().lower()
                 if override != 'y':
                     print("已取消更新。")
                     time.sleep(1.5)
@@ -564,15 +616,14 @@ def update_service():
                     time.sleep(1.5)
                     return
             
-            print(f"\n正在强制重置本地代码至 origin/{branch} ...", flush=True)
-            subprocess.run(["git", "reset", "--hard", f"origin/{branch}"], check=True)
-            
-            # Clean up python cache files
-            print("正在清理 Python 缓存 (pycache)...", flush=True)
-            subprocess.run(["find", ".", "-type", "d", "-name", "__pycache__", "-exec", "rm", "-rf", "{}", "+"], check=False)
+            print(f"\n正在 fast-forward 更新至 origin/{branch} ...", flush=True)
+            ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", "HEAD", f"origin/{branch}"])
+            if ancestor.returncode != 0:
+                raise RuntimeError("Remote history is not a fast-forward; refusing the update")
+            subprocess.run(["git", "merge", "--ff-only", f"origin/{branch}"], check=True)
             
             print("代码拉取成功，正在重新运行安装脚本...", flush=True)
-            subprocess.run(["bash", "install.sh"])
+            subprocess.run(["bash", "install.sh"], check=True)
             print("更新已完成！")
             time.sleep(2)
         except Exception as e:
@@ -625,7 +676,7 @@ def configure_web():
         print("=======================================================")
         print("               网页绑定与地址后缀配置                  ")
         print("=======================================================")
-        print(f"  [1] 切换绑定地址 (当前: {cfg.get('host', '0.0.0.0')})")
+        print(f"  [1] 切换绑定地址 (当前: {cfg.get('host', '127.0.0.1')})")
         print(f"  [2] 随机重置安全后缀 (当前: {cfg.get('secret_path', '')})")
         print("  [3] 返回主菜单")
         print("=======================================================")
@@ -635,19 +686,10 @@ def configure_web():
         if key == '1':
             print("\033[H\033[J", end="")
             print("选择网页登录绑定地址：")
-            print("  1. 仅允许本地 IPv4 登录 (127.0.0.1 - 更安全)")
-            print("  2. 允许 IPv4 公网登录 (0.0.0.0)")
-            print("  3. 允许 IPv4 & IPv6 双栈公网登录 (:: - 推荐)")
-            print("  4. 仅允许本地 IPv6 登录 (::1)")
-            sel = input("请选择 (1/2/3/4, 默认3): ").strip()
-            if sel == '1':
-                cfg['host'] = "127.0.0.1"
-            elif sel == '2':
-                cfg['host'] = "0.0.0.0"
-            elif sel == '4':
-                cfg['host'] = "::1"
-            else:
-                cfg['host'] = "::"
+            print("  1. 仅允许本地 IPv4 登录 (127.0.0.1 - 推荐)")
+            print("  2. 仅允许本地 IPv6 登录 (::1)")
+            sel = input("请选择 (1/2, 默认1): ").strip()
+            cfg['host'] = "::1" if sel == '2' else "127.0.0.1"
             save_ui_cfg(cfg)
             print(f"绑定地址已更新为: {cfg['host']}")
             ask_restart()
@@ -747,9 +789,13 @@ def configure_credentials():
             new_uname = input(f"请输入新管理账号 (回车默认 {curr_uname}): ").strip()
             if not new_uname:
                 new_uname = curr_uname
+            if not (1 <= len(new_uname) <= 64):
+                print("Error: username must be between 1 and 64 characters")
+                time.sleep(2)
+                continue
             new_pwd = input("请输入新管理密码 (不能为空): ").strip()
-            if not new_pwd:
-                print("错误: 密码不能为空！")
+            if not (12 <= len(new_pwd) <= 256):
+                print("错误: 密码长度必须为 12 至 256 个字符！")
                 time.sleep(2)
                 continue
             cfg['username'] = new_uname
@@ -765,7 +811,7 @@ def configure_credentials():
             cfg['password'] = new_pwd
             save_ui_cfg(cfg)
             print("密码随机重置成功！")
-            print(f"您的全新12位安全密码为: {new_pwd}")
+            print(f"您的全新20位安全密码为: {new_pwd}")
             print("密码已保存在本地，不需要重启服务，刷新浏览器即可登录。")
             input("\n按任意键返回菜单...")
         elif key == '3' or key == 'q' or key == '\x03':
@@ -820,10 +866,10 @@ def get_status_state():
     proxy_port = cfg.get("proxy_port", 7928)
     return (
         cfg.get("port", 8787),
-        cfg.get("secret_path", "EJsW2EeBo9lY"),
+        cfg.get("secret_path", ""),
         cfg.get("username", "未配置"),
         cfg.get("password", ""),
-        cfg.get("host", "0.0.0.0"),
+        cfg.get("host", "127.0.0.1"),
         state.get("is_connecting", False),
         state.get("active_openvpn_node_id", ""),
         state.get("last_check_message", ""),
@@ -985,7 +1031,7 @@ if [ ! -f "$AUTH_FILE" ]; then
     # Initialize defaults
     UI_PORT=8787
     # generate random secret suffix (12 chars alphanumeric)
-    SECRET_PATH=$(python3 -c "import secrets; print(secrets.token_urlsafe(18))")
+    SECRET_PATH=$(python3 -c "import secrets; print(secrets.token_hex(16))")
     # generate random password
     UI_PASSWORD=$(python3 -c "
 import secrets, string
@@ -1029,7 +1075,7 @@ while True:
             if [ -z "$input_suffix" ]; then
                 break
             fi
-            if [[ "$input_suffix" =~ ^[A-Za-z0-9]+$ ]]; then
+            if [[ "$input_suffix" =~ ^[A-Za-z0-9]+$ ]] && [ ${#input_suffix} -ge 16 ] && [ ${#input_suffix} -le 64 ]; then
                 SECRET_PATH=$input_suffix
                 break
             else
@@ -1039,7 +1085,7 @@ while True:
         
         # 3. Custom login username and password
         read -p "请输入登录账号 [默认 $UI_USERNAME]: " input_user
-        if [ -n "$input_user" ]; then
+        if [ -n "$input_user" ] && [ ${#input_user} -le 64 ]; then
             UI_USERNAME=$input_user
         fi
         
@@ -1048,11 +1094,11 @@ while True:
             if [ -z "$input_pass" ]; then
                 break
             fi
-            if [ ${#input_pass} -ge 4 ]; then
+            if [ ${#input_pass} -ge 12 ] && [ ${#input_pass} -le 256 ]; then
                 UI_PASSWORD=$input_pass
                 break
             else
-                echo -e "${RED}输入错误: 密码长度不能少于 4 位！${PLAIN}"
+                echo -e "${RED}输入错误: 密码长度必须为 12 至 256 位！${PLAIN}"
             fi
         done
     fi
@@ -1079,15 +1125,21 @@ os.chmod(auth_file, 0o600)
 PY
 fi
 
+if id aimilivpn >/dev/null 2>&1; then
+    AIMILI_GROUP=$(id -gn aimilivpn)
+    chown -R "aimilivpn:${AIMILI_GROUP}" "${INSTALL_DIR}/vpngate_data"
+    chmod 0700 "${INSTALL_DIR}/vpngate_data"
+fi
+
 # 8. Start service
 # Do not alter global rp_filter settings. The service adjusts only its own tun0
 # interface after creation so existing WireGuard/Xray routing is left unchanged.
 
 echo -e "\n正在启动 AimiliVPN 服务并初始化网络..."
 if command -v systemctl >/dev/null 2>&1; then
-    systemctl restart aimilivpn.service || true
+    systemctl restart aimilivpn.service
 elif command -v rc-service >/dev/null 2>&1; then
-    rc-service aimilivpn restart || true
+    rc-service aimilivpn restart
 fi
 
 # Wait and poll for node loading and active connection
@@ -1125,14 +1177,14 @@ if [ -z "$ACTIVE_ID" ]; then
     echo -e "  -> ${YELLOW}[加载超时]${PLAIN} 首次节点获取或连接超时，将在后台继续尝试..."
 fi
 
-SECRET_PATH="EJsW2EeBo9lY"
+SECRET_PATH=""
 USERNAME="未配置"
 PASSWORD="未配置"
 UI_PORT=8787
 PROXY_PORT=7928
 AUTH_FILE="${INSTALL_DIR}/vpngate_data/ui_auth.json"
 if [ -f "$AUTH_FILE" ]; then
-    SECRET_PATH=$(python3 -c "import json; print(json.load(open('$AUTH_FILE')).get('secret_path', 'EJsW2EeBo9lY'))" 2>/dev/null || echo "EJsW2EeBo9lY")
+    SECRET_PATH=$(python3 -c "import json; print(json.load(open('$AUTH_FILE')).get('secret_path', ''))" 2>/dev/null || echo "")
     USERNAME=$(python3 -c "import json; print(json.load(open('$AUTH_FILE')).get('username', '未配置'))" 2>/dev/null || echo "未配置")
     PASSWORD=$(python3 -c "import json; print(json.load(open('$AUTH_FILE')).get('password', '未配置'))" 2>/dev/null || echo "未配置")
     UI_PORT=$(python3 -c "import json; print(json.load(open('$AUTH_FILE')).get('port', 8787))" 2>/dev/null || echo "8787")
