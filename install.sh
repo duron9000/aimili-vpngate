@@ -1061,6 +1061,7 @@ while True:
     # when username/password contain quotes, backslashes, or shell metacharacters.
     python3 - "$AUTH_FILE" "$UI_PORT" "$SECRET_PATH" "$UI_USERNAME" "$UI_PASSWORD" <<'PY'
 import json
+import os
 import sys
 
 auth_file, ui_port, secret_path, username, password = sys.argv[1:6]
