@@ -11,6 +11,7 @@ import select
 import shlex
 import signal
 import socket
+import secrets
 import subprocess
 import threading
 import time
@@ -117,9 +118,29 @@ OPENVPN_AUTH_USER = os.environ.get("OPENVPN_AUTH_USER", "vpn")
 OPENVPN_AUTH_PASS = os.environ.get("OPENVPN_AUTH_PASS", "vpn")
 LOCAL_PROXY_HOST = os.environ.get("LOCAL_PROXY_HOST", "127.0.0.1")
 LOCAL_PROXY_PORT = env_int("LOCAL_PROXY_PORT", 7928, 1, 65535)
-UI_HOST = os.environ.get("UI_HOST", "::")
+UI_HOST = os.environ.get("UI_HOST", "127.0.0.1")
 UI_PORT = env_int("UI_PORT", 8787, 1, 65535)
 INVALID_BACKOFF_SECONDS = env_int("INVALID_BACKOFF_SECONDS", 30 * 60, 1)
+POLICY_ROUTE_TABLE = env_int("POLICY_ROUTE_TABLE", 1100, 1, 4294967295)
+POLICY_RULE_PRIORITY = env_int("POLICY_RULE_PRIORITY", 11000, 1, 32765)
+
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+def secure_bind_host(host: Any, allow_env: str, service_name: str) -> str:
+    value = str(host or "127.0.0.1").strip()
+    if value in LOOPBACK_HOSTS:
+        return value
+    if os.environ.get(allow_env) == "1":
+        return value
+    print(
+        f"[Security] Refusing public {service_name} bind {value!r}; "
+        f"set {allow_env}=1 only after adding TLS, authentication and firewall restrictions.",
+        flush=True,
+    )
+    return "127.0.0.1"
+
+LOCAL_PROXY_HOST = secure_bind_host(LOCAL_PROXY_HOST, "ALLOW_PUBLIC_PROXY", "proxy")
+UI_HOST = secure_bind_host(UI_HOST, "ALLOW_PUBLIC_UI", "Web UI")
 
 ROOT_DIR = Path(sys.executable).resolve().parent if globals().get("__compiled__") else Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ["VPNGATE_DATA_DIR"]).resolve() if os.environ.get("VPNGATE_DATA_DIR") else ROOT_DIR / "vpngate_data"
@@ -133,6 +154,7 @@ BLACKLIST_FILE = DATA_DIR / "blacklist.json"
 lock = threading.RLock()
 maintenance_lock = threading.Lock()
 active_sessions: dict[str, float] = {}
+failed_login_attempts: dict[str, list[float]] = {}
 active_openvpn_process: subprocess.Popen[str] | None = None
 active_openvpn_node_id = ""
 is_connecting = False
@@ -147,6 +169,11 @@ server_start_time = time.time()
 def ensure_dirs() -> None:
     DATA_DIR.mkdir(exist_ok=True, parents=True)
     CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+    try:
+        DATA_DIR.chmod(0o700)
+        CONFIG_DIR.chmod(0o700)
+    except OSError:
+        pass
     if not AUTH_FILE.exists():
         AUTH_FILE.write_text(f"{OPENVPN_AUTH_USER}\n{OPENVPN_AUTH_PASS}\n", encoding="utf-8")
         try:
@@ -174,7 +201,15 @@ def write_json(path: Path, data: Any) -> None:
     with lock:
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            tmp.chmod(0o600)
+        except OSError:
+            pass
         tmp.replace(path)
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
 
 def read_json(path: Path, default: Any) -> Any:
     with lock:
@@ -184,13 +219,12 @@ def read_json(path: Path, default: Any) -> Any:
             return default
 
 import hashlib
-import random
 
 def generate_random_password() -> str:
     import string
     chars = string.ascii_letters + string.digits
     while True:
-        pwd = "".join(random.choices(chars, k=12))
+        pwd = "".join(secrets.choice(chars) for _ in range(20))
         # Ensure it contains at least one lowercase, one uppercase, and one digit
         has_lower = any(c.islower() for c in pwd)
         has_upper = any(c.isupper() for c in pwd)
@@ -202,7 +236,7 @@ def generate_random_username() -> str:
     import string
     chars = string.ascii_letters + string.digits
     while True:
-        uname = "".join(random.choices(chars, k=12))
+        uname = "".join(secrets.choice(chars) for _ in range(16))
         # Ensure it starts with a letter and contains at least one lowercase, one uppercase, and one digit
         if uname[0].isalpha():
             has_lower = any(c.islower() for c in uname)
@@ -241,6 +275,11 @@ def load_ui_config() -> dict[str, Any]:
             except Exception:
                 pass
         
+        safe_host = secure_bind_host(config.get("host"), "ALLOW_PUBLIC_UI", "Web UI")
+        if config.get("host") != safe_host:
+            config["host"] = safe_host
+            updated = True
+
         if not config.get("username"):
             config["username"] = generate_random_username()
             updated = True
@@ -630,6 +669,10 @@ def fetch_api_text_via_proxy(url: str, ptype: str, phost: str, pport: int, use_s
 def fetch_api_text(url: str | None = None, use_ssl_verify: bool = True) -> str:
     if url is None:
         url = API_URL
+    if not url.startswith("https://"):
+        raise ValueError("Only certificate-verified HTTPS API endpoints are allowed")
+    if not use_ssl_verify:
+        raise ValueError("TLS certificate verification cannot be disabled")
     
     ptype, phost, pport = vpn_utils.get_upstream_proxy()
     if ptype and phost and pport:
@@ -647,14 +690,8 @@ def fetch_api_text(url: str | None = None, use_ssl_verify: bool = True) -> str:
             "Accept": "text/plain,*/*",
         },
     )
-    if url.startswith("https://") and not use_ssl_verify:
-        import ssl
-        ctx = ssl._create_unverified_context()
-        with urllib.request.urlopen(request, timeout=12, context=ctx) as response:
-            return response.read().decode("utf-8", errors="replace")
-    else:
-        with urllib.request.urlopen(request, timeout=12) as response:
-            return response.read().decode("utf-8", errors="replace")
+    with urllib.request.urlopen(request, timeout=12) as response:
+        return response.read().decode("utf-8", errors="replace")
 
 def parse_vpngate_rows(text: str) -> list[dict[str, str]]:
     lines = [line for line in text.splitlines() if line and not line.startswith("*")]
@@ -663,7 +700,50 @@ def parse_vpngate_rows(text: str) -> list[dict[str, str]]:
     return list(csv.DictReader(lines))
 
 def decode_config(encoded: str) -> str:
-    return base64.b64decode(encoded.encode("ascii"), validate=False).decode("utf-8", errors="replace")
+    if len(encoded) > 1024 * 1024:
+        raise ValueError("OpenVPN configuration is too large")
+    content = base64.b64decode(encoded.encode("ascii"), validate=True).decode("utf-8", errors="strict")
+    validate_openvpn_config(content)
+    return content
+
+SAFE_OPENVPN_DIRECTIVES = {
+    "auth", "auth-nocache", "auth-retry", "auth-user-pass", "ca", "cert", "cipher",
+    "client", "comp-lzo", "compress", "connect-retry", "connect-retry-max",
+    "connect-timeout", "data-ciphers", "data-ciphers-fallback", "dev", "dev-type",
+    "explicit-exit-notify", "fast-io", "float", "fragment", "inactive", "keepalive",
+    "key", "key-direction", "mssfix", "mute", "nobind", "persist-key", "persist-tun",
+    "ping", "ping-exit", "ping-restart", "proto", "pull", "pull-filter", "rcvbuf",
+    "remote", "remote-cert-tls", "reneg-sec", "resolv-retry", "route-nopull", "sndbuf",
+    "tls-auth", "tls-cipher", "tls-ciphersuites", "tls-client", "tls-crypt",
+    "tls-crypt-v2", "tls-version-max", "tls-version-min", "topology", "tun-mtu", "verb",
+    "verify-x509-name",
+}
+SAFE_OPENVPN_INLINE_BLOCKS = {"ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2"}
+
+def validate_openvpn_config(content: str) -> None:
+    """Reject config-file directives that could execute code or alter host routing."""
+    if not content or len(content.encode("utf-8")) > 768 * 1024:
+        raise ValueError("OpenVPN configuration is empty or too large")
+    inline_block: str | None = None
+    for line_number, raw_line in enumerate(content.splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if inline_block:
+            if line.lower() == f"</{inline_block}>":
+                inline_block = None
+            continue
+        if line.startswith("<") and line.endswith(">") and not line.startswith("</"):
+            block_name = line[1:-1].strip().lower()
+            if block_name not in SAFE_OPENVPN_INLINE_BLOCKS:
+                raise ValueError(f"Unsafe OpenVPN inline block <{block_name}> on line {line_number}")
+            inline_block = block_name
+            continue
+        directive = line.split(None, 1)[0].lstrip("-").lower()
+        if directive not in SAFE_OPENVPN_DIRECTIVES:
+            raise ValueError(f"Unsafe OpenVPN directive {directive!r} on line {line_number}")
+    if inline_block:
+        raise ValueError(f"Unterminated OpenVPN inline block <{inline_block}>")
 
 def load_blacklist() -> dict[str, dict[str, Any]]:
     now = time.time()
@@ -748,12 +828,8 @@ def fetch_candidates() -> list[dict[str, Any]]:
     max_attempts = 1 if has_cache else 2
     
     # 尝试 URLs 队列: 1. HTTPS(验证证书) 2. HTTPS(不验证证书) 3. HTTP
-    attempts_targets = [
-        (API_URL, True),
-        (API_URL, False)
-    ]
-    if API_URL.startswith("https://"):
-        attempts_targets.append((API_URL.replace("https://", "http://"), True))
+    # Security boundary: never downgrade node metadata/config downloads.
+    attempts_targets = [(API_URL, True)]
         
     log_to_json("INFO", "Main", "开始拉取官方 API 节点列表...")
     
@@ -848,6 +924,8 @@ def get_openvpn_version() -> float:
     return _openvpn_version
 
 def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> list[str]:
+    content = Path(config_file).read_text(encoding="utf-8", errors="strict")
+    validate_openvpn_config(content)
     command = split_openvpn_command()
     command.extend(
         [
@@ -872,6 +950,8 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
             "--auth-user-pass",
             str(AUTH_FILE),
             "--auth-nocache",
+            "--script-security",
+            "0",
         ]
     )
     
@@ -887,7 +967,6 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
         command.extend(["--capath", "/etc/ssl/certs"])
     
     try:
-        content = Path(config_file).read_text(encoding="utf-8", errors="replace")
         if vpn_utils.is_config_tcp(content):
             ptype, host, port = vpn_utils.get_upstream_proxy()
             auth_file = upstream_proxy_auth_file()
@@ -1088,21 +1167,21 @@ def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bo
 
 def setup_policy_routing(interface: str = "tun0") -> None:
     try:
-        subprocess.run(["ip", "rule", "del", "table", "100"], capture_output=True, timeout=2)
+        subprocess.run(["ip", "rule", "del", "pref", str(POLICY_RULE_PRIORITY)], capture_output=True, timeout=2)
     except Exception:
         pass
     try:
-        subprocess.run(["ip", "route", "flush", "table", "100"], capture_output=True, timeout=2)
+        subprocess.run(["ip", "route", "flush", "table", str(POLICY_ROUTE_TABLE)], capture_output=True, timeout=2)
     except Exception:
         pass
     
     success = False
     for attempt in range(1, 4):
         try:
-            subprocess.run(["ip", "route", "add", "default", "dev", interface, "table", "100"], check=True, timeout=2)
-            subprocess.run(["ip", "rule", "add", "oif", interface, "table", "100"], check=True, timeout=2)
+            subprocess.run(["ip", "route", "add", "default", "dev", interface, "table", str(POLICY_ROUTE_TABLE)], check=True, timeout=2)
+            subprocess.run(["ip", "rule", "add", "pref", str(POLICY_RULE_PRIORITY), "oif", interface, "table", str(POLICY_ROUTE_TABLE)], check=True, timeout=2)
             # 配置反向路径过滤 rp_filter 为 loose 模式 (2)，防止回包被内核静默丢弃
-            for proc_path in ["all", "default", interface]:
+            for proc_path in [interface]:
                 try:
                     subprocess.run(["sysctl", "-w", f"net.ipv4.conf.{proc_path}.rp_filter=2"], capture_output=True, timeout=2)
                 except Exception:
@@ -1115,14 +1194,14 @@ def setup_policy_routing(interface: str = "tun0") -> None:
             time.sleep(1)
             
     if not success:
-        print("[路由配置失败] [错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败。原因: 无法向路由表 100 添加默认路由，这可能会导致通过 VPN 接口的出站路由无法正常解析。请检查系统是否支持策略路由、iproute2 工具是否完整，以及是否具有 root 权限。", flush=True)
-        log_to_json("ERROR", "Routing", "[错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败。原因: 无法向路由表 100 添加默认路由")
+        print(f"[路由配置失败] [错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败。原因: 无法向路由表 {POLICY_ROUTE_TABLE} 添加默认路由，这可能会导致通过 VPN 接口的出站路由无法正常解析。请检查系统是否支持策略路由、iproute2 工具是否完整，以及是否具有 root 权限。", flush=True)
+        log_to_json("ERROR", "Routing", f"[错误代码 3003] [ERR_ROUTE_TABLE_ADD_FAILED] 策略路由配置失败。原因: 无法向路由表 {POLICY_ROUTE_TABLE} 添加默认路由")
 
 def cleanup_policy_routing() -> None:
     try:
-        subprocess.run(["ip", "rule", "del", "table", "100"], capture_output=True, timeout=2)
-        subprocess.run(["ip", "route", "flush", "table", "100"], capture_output=True, timeout=2)
-        print("[policy_routing] Cleared policy routing table 100", flush=True)
+        subprocess.run(["ip", "rule", "del", "pref", str(POLICY_RULE_PRIORITY)], capture_output=True, timeout=2)
+        subprocess.run(["ip", "route", "flush", "table", str(POLICY_ROUTE_TABLE)], capture_output=True, timeout=2)
+        print(f"[policy_routing] Cleared policy routing table {POLICY_ROUTE_TABLE}", flush=True)
     except Exception:
         pass
 
@@ -5060,6 +5139,31 @@ def active_node_pinger() -> None:
 
 
 class Handler(BaseHTTPRequestHandler):
+    def end_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        )
+        super().end_headers()
+
+    def login_is_rate_limited(self) -> bool:
+        client_ip = self.client_address[0]
+        cutoff = time.time() - 300
+        with lock:
+            recent = [ts for ts in failed_login_attempts.get(client_ip, []) if ts >= cutoff]
+            failed_login_attempts[client_ip] = recent
+            return len(recent) >= 10
+
+    def record_failed_login(self) -> None:
+        client_ip = self.client_address[0]
+        with lock:
+            failed_login_attempts.setdefault(client_ip, []).append(time.time())
+
     def get_secret_path(self) -> str:
         ui_cfg = load_ui_config()
         return ui_cfg.get("secret_path", "EJsW2EeBo9lY")
@@ -5321,6 +5425,9 @@ class Handler(BaseHTTPRequestHandler):
         
         if effective_path == "/api/login":
             try:
+                if self.login_is_rate_limited():
+                    self.send_json({"ok": False, "error": "Too many failed login attempts"}, HTTPStatus.TOO_MANY_REQUESTS)
+                    return
                 payload = self.read_json_body()
                 input_pwd = str(payload.get("password") or "")
                 input_uname = str(payload.get("username") or "")
@@ -5329,10 +5436,15 @@ class Handler(BaseHTTPRequestHandler):
                 expected_pwd = ui_cfg.get("password", "")
                 expected_uname = ui_cfg.get("username", "admin")
                 
-                if expected_pwd and input_pwd == expected_pwd and input_uname == expected_uname:
+                if (
+                    expected_pwd
+                    and secrets.compare_digest(input_pwd, str(expected_pwd))
+                    and secrets.compare_digest(input_uname, str(expected_uname))
+                ):
                     token = uuid.uuid4().hex
                     with lock:
                         active_sessions[token] = time.time() + 30 * 24 * 3600
+                        failed_login_attempts.pop(self.client_address[0], None)
                     body = json.dumps({"ok": True}).encode("utf-8")
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -5340,10 +5452,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Cache-Control", "no-store")
                     secret_path = self.get_secret_path()
                     cookie_path = f"/{secret_path}/" if secret_path else "/"
-                    self.send_header("Set-Cookie", f"session={token}; Path={cookie_path}; HttpOnly; SameSite=Lax; Max-Age=2592000")
+                    secure_cookie = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+                    self.send_header("Set-Cookie", f"session={token}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age=2592000{secure_cookie}")
                     self.end_headers()
                     self.wfile.write(body)
                 else:
+                    self.record_failed_login()
                     self.send_json({"ok": False, "error": "用户名或密码不正确，请重新输入"}, HTTPStatus.FORBIDDEN)
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
