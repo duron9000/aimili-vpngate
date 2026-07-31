@@ -130,6 +130,8 @@ class SecurityTests(unittest.TestCase):
         self.assertIn("CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW", installer)
         self.assertIn("ProtectSystem=strict", installer)
         self.assertIn('git merge --ff-only "origin/${DEPLOY_BRANCH}"', installer)
+        self.assertIn('if [ "$AUTH_WAS_CREATED" = "y" ]; then', installer)
+        self.assertIn("升级时不显示", installer)
         self.assertNotIn("git reset --hard", installer)
         self.assertNotIn("git fetch --all", installer)
 

@@ -1020,6 +1020,7 @@ mkdir -p "${INSTALL_DIR}/vpngate_data"
 chmod 700 "${INSTALL_DIR}/vpngate_data"
 
 is_custom="n"
+AUTH_WAS_CREATED="n"
 if [ ! -f "$AUTH_FILE" ]; then
     if [ -t 0 ]; then
         echo -e "\n${YELLOW}检测到是首次安装，是否需要自定义配置网页端参数（端口/安全后缀/登录账号密码）？${PLAIN}"
@@ -1123,6 +1124,7 @@ with open(auth_file, "w", encoding="utf-8") as f:
     json.dump(cfg, f, ensure_ascii=False, indent=2)
 os.chmod(auth_file, 0o600)
 PY
+    AUTH_WAS_CREATED="y"
 fi
 
 if id aimilivpn >/dev/null 2>&1; then
@@ -1197,7 +1199,11 @@ echo -e "${GREEN}==========================================================${PLA
 echo -e "  * 网页控制面板仅监听 VPS 本机: ${BLUE}http://127.0.0.1:${UI_PORT}/${SECRET_PATH}/${PLAIN}"
 echo -e "  * 本地访问方法: ${YELLOW}ssh -N -L ${UI_PORT}:127.0.0.1:${UI_PORT} root@VPS${PLAIN}"
 echo -e "  * 网页管理账号:  ${YELLOW}${USERNAME}${PLAIN}"
-echo -e "  * 网页管理密码:  ${YELLOW}${PASSWORD}${PLAIN}"
+if [ "$AUTH_WAS_CREATED" = "y" ]; then
+    echo -e "  * 网页管理密码（仅首次显示）: ${YELLOW}${PASSWORD}${PLAIN}"
+else
+    echo -e "  * 网页管理密码:  ${YELLOW}[已保留，升级时不显示；可用 ml password 重置]${PLAIN}"
+fi
 echo -e "  * HTTP/SOCKS5 代理端口:  ${BLUE}http://127.0.0.1:${PROXY_PORT}/${PLAIN}  或  ${BLUE}http://[::1]:${PROXY_PORT}/${PLAIN}"
 echo -e " --------------------------------------------------------"
 echo -e "  * 快速状态指令:   ${YELLOW}ml status${PLAIN}  或  ${YELLOW}ml${PLAIN}"
